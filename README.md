@@ -19,7 +19,7 @@ Firmware for the **M5Camera B with an ESP32, OV2640, and PSRAM**. Put it on the 
 
    In PowerShell, use `Copy-Item main/wifi_credentials.example.h main/wifi_credentials.h`.
 
-3. To change the camera settings, run `idf.py menuconfig` and open **Camera model**. The menu exposes the board, JPEG resolution, JPEG quantization, camera input clock (XCLK), and frame buffer count. With PSRAM enabled, the M5Camera B defaults to 1600 × 1200, JPEG quantization 10, 22 MHz XCLK, and three frame buffers. Lower JPEG quantization values retain more detail.
+3. To change the camera settings, run `idf.py menuconfig` and open **Camera model**. The menu exposes the board, JPEG resolution, JPEG quantization, camera input clock (XCLK), and frame buffer count. With PSRAM enabled, the M5Camera B defaults to 1600 × 1200, JPEG quantization 10, 10 MHz XCLK, and two frame buffers. Lower JPEG quantization values retain more detail.
 
 4. Connect the camera over USB. Check the serial port before flashing if another ESP device is connected. Replace `PORT` with the camera's port, such as `COM4` or `/dev/ttyUSB0`.
 
@@ -43,18 +43,9 @@ The original `http://CAMERA_IP/` stream URL redirects to port 81. The CameraWebS
 
 ## Performance
 
-The default M5Camera B build runs the camera DMA filter on core 0 and the Wi-Fi and HTTP tasks on core 1. Three JPEG buffers let the sensor capture a frame while the streamer sends another. The stream keeps only the newest queued frame, and pauses between frames to let snapshot requests finish. The default profile uses a 240 MHz CPU, a 24 KiB TCP send buffer, and disables Wi-Fi modem sleep for lower latency while powered over USB. [Espressif Wi-Fi performance and power saving](https://docs.espressif.com/projects/esp-idf/en/v4.0.4/api-guides/wifi.html)
+The default M5Camera B build uses the original 160 MHz CPU and 10 MHz sensor input clock, with Wi-Fi modem sleep enabled. The camera DMA filter runs on core 0 and the Wi-Fi and HTTP tasks run on core 1. The HTTP handler sends the sensor's own JPEG and writes the multipart header into reserved space before the image, so each frame needs one HTTP chunk and the JPEG itself stays in place. The driver holds one queued frame, and the live stream pauses between frames to let snapshots finish.
 
-On one M5Camera B, both firmwares were tested at 1600 × 1200, JPEG quantization 10, a 240 MHz CPU, and with Wi-Fi sleep disabled. Each test measured live frames for 30 seconds, followed by 10 snapshot requests while the live connection stayed open.
-
-| Firmware | XCLK | Live fps | Median JPEG | Median snapshot latency | Snapshots received |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| This fork | 20 MHz | 12.19 | 80.9 KiB | 207 ms | 10/10 |
-| CameraWebServer (Arduino-ESP32 3.3.3) | 20 MHz | 2.96 | 111.9 KiB | 398 ms | 10/10 |
-| This fork (default) | 22 MHz | 13.17 | 54.3 KiB | 221 ms | 10/10 |
-| CameraWebServer (Arduino-ESP32 3.3.3) | 22 MHz | 2.66 | 108.1 KiB | 371 ms | 10/10 |
-
-Wi-Fi RSSI at association was −75 dBm for this fork and −77 dBm for CameraWebServer. This fork uses three frame buffers and CameraWebServer uses two. The two drivers produced different JPEG sizes despite the same quantization setting. On this unit, the optional 24 MHz setting delivered 6.57 fps with 164.6 KiB median JPEGs, so the default stays at 22 MHz. Results vary with the scene, lighting, and network.
+At the default clock, the OV2640's packed I2S FIFO mode puts two JPEG samples into each DMA word. At 1600 × 1200 this cuts DMA buffer memory from **50 KiB to 25 KiB**. There are still two JPEG frame buffers. The application image is about **10 KiB smaller** than the prior snapshot-priority build at the same clocks. To troubleshoot a different sensor revision, disable **Pack two OV2640 JPEG samples per DMA word** in `idf.py menuconfig`.
 
 ## Reproduce the benchmark
 
@@ -65,7 +56,7 @@ python tools/benchmark_camera.py CAMERA_IP --firmware m5stack --seconds 30 --sna
 python tools/benchmark_camera.py CAMERA_IP --firmware camerawebserver --seconds 30 --snapshots 10
 ```
 
-Run the second command with Espressif CameraWebServer installed. For the configuration above, select `CAMERA_MODEL_M5STACK_V2_PSRAM`, enable PSRAM, set the post-initialization frame size to UXGA, and use the 240 MHz CPU setting. To select a 22 MHz input clock in CameraWebServer, request `http://CAMERA_IP/xclk?xclk=22` before opening the stream. Keep the camera position, lighting, network, JPEG quality, and sensor clock fixed across both runs. Record the CPU clock, Wi-Fi power-saving mode, firmware version, and RSSI alongside the results. The benchmark measures live-stream frame rate and snapshot latency while the live stream is open. It expects 1600 × 1200 by default. To test SVGA, configure both firmwares for that resolution and pass `--resolution 800x600`. Add `--json` to write machine-readable results to standard output. [CameraWebServer from Arduino-ESP32 3.3.3](https://github.com/espressif/arduino-esp32/tree/3.3.3/libraries/ESP32/examples/Camera/CameraWebServer)
+Run the second command with Espressif CameraWebServer installed. To match the fork's defaults, select `CAMERA_MODEL_M5STACK_V2_PSRAM`, enable PSRAM, set the post-initialization frame size to UXGA, set the sensor clock to 10 MHz, enable Wi-Fi sleep, and select a 160 MHz CPU. Keep the camera position, lighting, Wi-Fi access point, and JPEG quantization fixed across both runs. Record the firmware version and RSSI alongside the results. To test SVGA, configure both firmwares for that resolution and pass `--resolution 800x600`. Add `--json` to write machine-readable results to standard output. [CameraWebServer from Arduino-ESP32 3.3.3](https://github.com/espressif/arduino-esp32/tree/3.3.3/libraries/ESP32/examples/Camera/CameraWebServer)
 
 ## Compatibility and original examples
 

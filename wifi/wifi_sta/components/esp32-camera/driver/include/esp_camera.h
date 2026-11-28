@@ -119,6 +119,10 @@ typedef struct {
     struct timeval timestamp;   /*!< Timestamp since boot of the first DMA buffer of the frame */
 } camera_fb_t;
 
+/* Camera-owned JPEG buffers reserve this writable prefix immediately before
+ * buf, for protocol framing without copying the JPEG. Valid while held. */
+#define CAMERA_JPEG_PREFIX_SIZE 96
+
 #define ESP_ERR_CAMERA_BASE 0x20000
 #define ESP_ERR_CAMERA_NOT_DETECTED             (ESP_ERR_CAMERA_BASE + 1)
 #define ESP_ERR_CAMERA_FAILED_TO_SET_FRAME_SIZE (ESP_ERR_CAMERA_BASE + 2)

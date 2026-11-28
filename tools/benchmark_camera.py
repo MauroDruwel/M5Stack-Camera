@@ -100,6 +100,7 @@ def measure_stream(host, path, expected, seconds):
         "valid_frames": len(arrivals),
         "invalid_frames": invalid,
         "median_jpeg_kib": round(statistics.median(sizes) / 1024, 1),
+        "jpeg_payload_mbps": round(8 * sum(sizes) / elapsed / 1_000_000, 2),
         "p95_frame_gap_ms": round(gaps[math.ceil(0.95 * len(gaps)) - 1]) if gaps else None,
     }
 
@@ -188,7 +189,8 @@ def main():
         print(f"{args.firmware} at {args.resolution}")
         print(f"Live: {stream['fps']:.2f} fps ({stream['valid_frames']} valid frames in "
               f"{stream['seconds']:.2f} s, {stream['invalid_frames']} invalid), "
-              f"median JPEG {stream['median_jpeg_kib']} KiB")
+              f"median JPEG {stream['median_jpeg_kib']} KiB, "
+              f"JPEG payload {stream['jpeg_payload_mbps']} Mbit/s")
         if stream["p95_frame_gap_ms"] is not None:
             print(f"Live frame gap, 95th percentile: {stream['p95_frame_gap_ms']} ms")
         print(f"Snapshots while live: {concurrent['snapshots_received']}/{args.snapshots}")

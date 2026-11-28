@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
@@ -33,14 +34,13 @@ static const char* _STREAM_PART =
     "\r\n--" PART_BOUNDARY "\r\n"
     "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
 
-static EventGroupHandle_t s_wifi_event_group;
 static EventGroupHandle_t s_capture_events;
 static SemaphoreHandle_t s_capture_lock;
 static ip4_addr_t s_ip_addr;
-const int CONNECTED_BIT = BIT0;
 extern void led_brightness(int duty);
 static camera_config_t camera_config = {
     .pin_reset = CAM_PIN_RESET,
+    .pin_pwdn = -1,
     .pin_xclk = CAM_PIN_XCLK,
     .pin_sscb_sda = CAM_PIN_SIOD,
     .pin_sscb_scl = CAM_PIN_SIOC,
@@ -108,7 +108,6 @@ void app_main()
 #ifdef CAM_USE_WIFI
     wifi_init_softap();
 
-    vTaskDelay(100 / portTICK_PERIOD_MS);
     ESP_ERROR_CHECK(http_server_init());
 #endif
 }
@@ -164,9 +163,7 @@ static esp_err_t jpg_httpd_handler(httpd_req_t *req)
 esp_err_t jpg_stream_httpd_handler(httpd_req_t *req){
     camera_fb_t * fb = NULL;
     esp_err_t res = ESP_OK;
-    size_t _jpg_buf_len;
-    uint8_t * _jpg_buf;
-    char part_buf[96];
+    char part_buf[CAMERA_JPEG_PREFIX_SIZE];
 
     res = httpd_resp_set_type(req, _STREAM_CONTENT_TYPE);
     if(res == ESP_OK){
@@ -183,34 +180,20 @@ esp_err_t jpg_stream_httpd_handler(httpd_req_t *req){
             ESP_LOGE(TAG, "Camera capture failed");
             res = ESP_FAIL;
             break;
-        } else {
-            if(fb->format != PIXFORMAT_JPEG){
-                bool jpeg_converted = frame2jpg(fb, 80, &_jpg_buf, &_jpg_buf_len);
-                if(!jpeg_converted){
-                    ESP_LOGE(TAG, "JPEG compression failed");
-                    esp_camera_fb_return(fb);
-                    res = ESP_FAIL;
-                    break;
-                }
-            } else {
-                _jpg_buf_len = fb->len;
-                _jpg_buf = fb->buf;
-            }
         }
-        if(res == ESP_OK){
+        if(fb->format == PIXFORMAT_JPEG){
             int header_len = snprintf(part_buf, sizeof(part_buf), _STREAM_PART,
-                                      (unsigned)_jpg_buf_len);
+                                      (unsigned)fb->len);
             if (header_len < 0 || (size_t)header_len >= sizeof(part_buf)) {
                 res = ESP_FAIL;
             } else {
-                res = httpd_resp_send_chunk(req, part_buf, header_len);
+                // Prefix space belongs to this frame until it is returned.
+                char *part = (char *)fb->buf - header_len;
+                memcpy(part, part_buf, header_len);
+                res = httpd_resp_send_chunk(req, part, header_len + fb->len);
             }
-        }
-        if(res == ESP_OK){
-            res = httpd_resp_send_chunk(req, (const char *)_jpg_buf, _jpg_buf_len);
-        }
-        if(fb->format != PIXFORMAT_JPEG){
-            free(_jpg_buf);
+        } else {
+            res = ESP_FAIL;
         }
         esp_camera_fb_return(fb);
         if(res != ESP_OK){
@@ -302,21 +285,9 @@ static esp_err_t event_handler(void* ctx, system_event_t* event)
     case SYSTEM_EVENT_STA_GOT_IP:
       ESP_LOGI(TAG, "got ip:%s", ip4addr_ntoa(&event->event_info.got_ip.ip_info.ip));
       s_ip_addr = event->event_info.got_ip.ip_info.ip;
-      xEventGroupSetBits(s_wifi_event_group, CONNECTED_BIT);
-      break;
-    case SYSTEM_EVENT_AP_STACONNECTED:
-      ESP_LOGI(TAG, "station:" MACSTR " join, AID=%d", MAC2STR(event->event_info.sta_connected.mac),
-               event->event_info.sta_connected.aid);
-      xEventGroupSetBits(s_wifi_event_group, CONNECTED_BIT);
-      break;
-    case SYSTEM_EVENT_AP_STADISCONNECTED:
-      ESP_LOGI(TAG, "station:" MACSTR "leave, AID=%d", MAC2STR(event->event_info.sta_disconnected.mac),
-               event->event_info.sta_disconnected.aid);
-      xEventGroupClearBits(s_wifi_event_group, CONNECTED_BIT);
       break;
     case SYSTEM_EVENT_STA_DISCONNECTED:
       esp_wifi_connect();
-      xEventGroupClearBits(s_wifi_event_group, CONNECTED_BIT);
       break;
     default:
       break;
@@ -326,15 +297,12 @@ static esp_err_t event_handler(void* ctx, system_event_t* event)
 
 static void wifi_init_softap() 
 {
-  s_wifi_event_group = xEventGroupCreate();
-
   tcpip_adapter_init();
   ESP_ERROR_CHECK(esp_event_loop_init(event_handler, NULL));
 
   wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
   ESP_ERROR_CHECK(esp_wifi_init(&cfg));
   ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
-  ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
 
   wifi_config_t wifi_config = {
       .sta = {

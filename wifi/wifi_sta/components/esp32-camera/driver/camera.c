@@ -88,6 +88,7 @@ typedef struct camera_fb_s {
     size_t size;
     uint8_t ref;
     uint8_t bad;
+    uint8_t *allocation;
     struct camera_fb_s * next;
 } camera_fb_int_t;
 
@@ -113,6 +114,7 @@ typedef struct {
     size_t dma_received_count;
     size_t dma_filtered_count;
     size_t dma_per_line;
+    size_t dma_fb_bytes;
     size_t dma_buf_width;
     size_t dma_sample_count;
 
@@ -146,6 +148,9 @@ static void dma_filter_grayscale_highspeed(const dma_elem_t* src, lldesc_t* dma_
 static void dma_filter_yuyv(const dma_elem_t* src, lldesc_t* dma_desc, uint8_t* dst);
 static void dma_filter_yuyv_highspeed(const dma_elem_t* src, lldesc_t* dma_desc, uint8_t* dst);
 static void dma_filter_jpeg(const dma_elem_t* src, lldesc_t* dma_desc, uint8_t* dst);
+#if CONFIG_M5CAM_PACKED_JPEG_DMA
+static void dma_filter_jpeg_packed(const dma_elem_t* src, lldesc_t* dma_desc, uint8_t* dst);
+#endif
 static void i2s_stop(bool* need_yield);
 
 static bool is_hs_mode()
@@ -224,7 +229,7 @@ static void camera_fb_deinit()
         if(_fb2->next == _fb1) {
             s_state->fb = NULL;
         }
-        free(_fb2->buf);
+        free(_fb2->allocation);
         free(_fb2);
     }
 }
@@ -240,26 +245,25 @@ static esp_err_t camera_fb_init(size_t count)
     ESP_LOGI(TAG, "Allocating %u frame buffers (%d KB total)", count, (s_state->fb_size * count) / 1024);
 
     camera_fb_int_t * _fb = NULL, * _fb1 = NULL, * _fb2 = NULL;
+    const size_t prefix = s_state->config.pixel_format == PIXFORMAT_JPEG ?
+        CAMERA_JPEG_PREFIX_SIZE : 0;
     for(size_t i = 0; i < count; i++) {
-        _fb2 = (camera_fb_int_t *)malloc(sizeof(camera_fb_int_t));
+        _fb2 = calloc(1, sizeof(*_fb2));
         if(!_fb2) {
             goto fail;
         }
-        memset(_fb2, 0, sizeof(camera_fb_int_t));
         _fb2->size = s_state->fb_size;
-        _fb2->buf = (uint8_t*) calloc(_fb2->size, 1);
-        if(!_fb2->buf) {
-            ESP_LOGI(TAG, "Allocating %d KB frame buffer in PSRAM", s_state->fb_size/1024);
-            _fb2->buf = (uint8_t*) heap_caps_calloc(_fb2->size, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        } else {
-            ESP_LOGI(TAG, "Allocating %d KB frame buffer in OnBoard RAM", s_state->fb_size/1024);
+        const size_t bytes = _fb2->size + prefix;
+        _fb2->allocation = calloc(bytes, 1);
+        if(!_fb2->allocation) {
+            _fb2->allocation = heap_caps_calloc(bytes, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         }
-        if(!_fb2->buf) {
+        if(!_fb2->allocation) {
             free(_fb2);
             ESP_LOGE(TAG, "Allocating %d KB frame buffer Failed", s_state->fb_size/1024);
             goto fail;
         }
-        memset(_fb2->buf, 0, _fb2->size);
+        _fb2->buf = _fb2->allocation + prefix;
         _fb2->next = _fb;
         _fb = _fb2;
         if(!i) {
@@ -278,7 +282,7 @@ fail:
     while(_fb) {
         _fb2 = _fb;
         _fb = _fb->next;
-        free(_fb2->buf);
+        free(_fb2->allocation);
         free(_fb2);
     }
     return ESP_ERR_NO_MEM;
@@ -299,23 +303,26 @@ static esp_err_t dma_desc_init()
     size_t dma_desc_count = dma_per_line * 4;
     s_state->dma_buf_width = line_size;
     s_state->dma_per_line = dma_per_line;
+    s_state->dma_fb_bytes = s_state->width * s_state->fb_bytes_per_pixel / dma_per_line;
     s_state->dma_desc_count = dma_desc_count;
     ESP_LOGD(TAG, "DMA buffer size: %d, DMA buffers per line: %d", buf_size, dma_per_line);
     ESP_LOGD(TAG, "DMA buffer count: %d", dma_desc_count);
-    ESP_LOGD(TAG, "DMA buffer total: %d bytes", buf_size * dma_desc_count);
+    ESP_LOGI(TAG, "DMA buffers: %u x %u bytes (%u bytes total)",
+             (unsigned)dma_desc_count, (unsigned)buf_size, (unsigned)(buf_size * dma_desc_count));
 
-    s_state->dma_buf = (dma_elem_t**) malloc(sizeof(dma_elem_t*) * dma_desc_count);
+    s_state->dma_buf = calloc(dma_desc_count, sizeof(*s_state->dma_buf));
     if (s_state->dma_buf == NULL) {
         return ESP_ERR_NO_MEM;
     }
-    s_state->dma_desc = (lldesc_t*) malloc(sizeof(lldesc_t) * dma_desc_count);
+    s_state->dma_desc = heap_caps_malloc(sizeof(*s_state->dma_desc) * dma_desc_count,
+                                       MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     if (s_state->dma_desc == NULL) {
         return ESP_ERR_NO_MEM;
     }
     size_t dma_sample_count = 0;
     for (int i = 0; i < dma_desc_count; ++i) {
         ESP_LOGD(TAG, "Allocating DMA buffer #%d, size=%d", i, buf_size);
-        dma_elem_t* buf = (dma_elem_t*) malloc(buf_size);
+        dma_elem_t* buf = heap_caps_malloc(buf_size, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
         if (buf == NULL) {
             return ESP_ERR_NO_MEM;
         }
@@ -655,7 +662,7 @@ static void IRAM_ATTR camera_fb_done()
 
 static void IRAM_ATTR dma_finish_frame()
 {
-    size_t buf_len = s_state->width * s_state->fb_bytes_per_pixel / s_state->dma_per_line;
+    const size_t buf_len = s_state->dma_fb_bytes;
 
     if(!s_state->fb->ref) {
         // is the frame bad?
@@ -703,7 +710,7 @@ static void IRAM_ATTR dma_filter_buffer(size_t buf_idx)
     }
 
     //check if there is enough space in the frame buffer for the new data
-    size_t buf_len = s_state->width * s_state->fb_bytes_per_pixel / s_state->dma_per_line;
+    const size_t buf_len = s_state->dma_fb_bytes;
     size_t fb_pos = s_state->dma_filtered_count * buf_len;
     if(fb_pos > s_state->fb_size - buf_len) {
         //size_t processed = s_state->dma_received_count * buf_len;
@@ -755,17 +762,32 @@ static void IRAM_ATTR dma_filter_task(void *pvParameters)
 
 static void IRAM_ATTR dma_filter_jpeg(const dma_elem_t* src, lldesc_t* dma_desc, uint8_t* dst)
 {
-    size_t end = dma_desc->length / sizeof(dma_elem_t) / 4;
-    // manually unrolling 4 iterations of the loop here
-    for (size_t i = 0; i < end; ++i) {
+    const dma_elem_t *end = src + (dma_desc->length / (4 * sizeof(*src))) * 4;
+    for (; src != end; src += 4, dst += 4) {
         dst[0] = src[0].sample1;
         dst[1] = src[1].sample1;
         dst[2] = src[2].sample1;
         dst[3] = src[3].sample1;
-        src += 4;
-        dst += 4;
     }
 }
+
+#if CONFIG_M5CAM_PACKED_JPEG_DMA
+static void IRAM_ATTR dma_filter_jpeg_packed(const dma_elem_t* src, lldesc_t* dma_desc, uint8_t* dst)
+{
+    const size_t words = dma_desc->length / sizeof(*src);
+    const dma_elem_t *end = src + (words & ~(size_t)1);
+    for (; src != end; src += 2, dst += 4) {
+        dst[0] = src[0].sample1;
+        dst[1] = src[0].sample2;
+        dst[2] = src[1].sample1;
+        dst[3] = src[1].sample2;
+    }
+    if (words & 1) {
+        dst[0] = src[0].sample1;
+        dst[1] = src[0].sample2;
+    }
+}
+#endif
 
 static void IRAM_ATTR dma_filter_grayscale(const dma_elem_t* src, lldesc_t* dma_desc, uint8_t* dst)
 {
@@ -1174,6 +1196,12 @@ esp_err_t camera_init(const camera_config_t* config)
         s_state->fb_size = (s_state->width * s_state->height * s_state->fb_bytes_per_pixel) / compression_ratio_bound;
         s_state->dma_filter = &dma_filter_jpeg;
         s_state->sampling_mode = SM_0A00_0B00;
+#if CONFIG_M5CAM_PACKED_JPEG_DMA
+        if (s_state->sensor.id.PID == OV2640_PID && config->xclk_freq_hz == 10000000) {
+            s_state->dma_filter = &dma_filter_jpeg_packed;
+            s_state->sampling_mode = SM_0A0B_0C0D;
+        }
+#endif
     } else {
         ESP_LOGE(TAG, "Requested format is not supported");
         err = ESP_ERR_NOT_SUPPORTED;
