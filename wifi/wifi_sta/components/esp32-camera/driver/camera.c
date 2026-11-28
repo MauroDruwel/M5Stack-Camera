@@ -534,7 +534,7 @@ static void IRAM_ATTR i2s_stop(bool* need_yield)
     }
 
     size_t val = SIZE_MAX;
-    BaseType_t higher_priority_task_woken;
+    BaseType_t higher_priority_task_woken = pdFALSE;
     BaseType_t ret = xQueueSendFromISR(s_state->data_ready, &val, &higher_priority_task_woken);
     if(need_yield && !*need_yield) {
         *need_yield = (ret == pdTRUE && higher_priority_task_woken == pdTRUE);
@@ -550,7 +550,7 @@ static void IRAM_ATTR signal_dma_buf_received(bool* need_yield)
         *need_yield = false;
         return;
     }
-    BaseType_t higher_priority_task_woken;
+    BaseType_t higher_priority_task_woken = pdFALSE;
     BaseType_t ret = xQueueSendFromISR(s_state->data_ready, &dma_desc_filled, &higher_priority_task_woken);
     if (ret != pdTRUE) {
         if(!s_state->fb->ref) {
@@ -672,6 +672,8 @@ static void IRAM_ATTR dma_finish_frame()
             *((uint32_t *)s_state->fb->buf) = 0;
             if(s_state->config.fb_count == 1) {
                 i2s_start_bus();
+            } else {
+                camera_fb_done();
             }
             //ets_printf("bad\n");
         } else {
@@ -1313,6 +1315,9 @@ fail:
 
 esp_err_t esp_camera_init(const camera_config_t* config)
 {
+    if (s_state != NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
     camera_model_t camera_model = CAMERA_NONE;
     esp_err_t err = camera_probe(config, &camera_model);
     if (err != ESP_OK) {

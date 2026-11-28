@@ -61,9 +61,24 @@ Association RSSI ranged from −77 to −71 dBm. JPEG sizes differed with the sa
 
 A separate 60-second run of this fork delivered **340 valid frames (5.66 fps)** and **20/20 snapshots** while the stream was open. The legacy DMA option was also tested on the same camera.
 
+### Repeat comparison with larger frames
+
+The order was packed DMA, prior build, prior build, packed DMA, with the clocks and image settings above. Each stream-only window lasted about 25 seconds. The firmware logged zero snapshot requests during those windows, and the JPEG quantization tables matched in both builds.
+
+| Build | RSSI at association | Live fps | Median JPEG | JPEG payload |
+| --- | ---: | ---: | ---: | ---: |
+| Packed DMA | −82 dBm | 2.91 | 143.8 KiB | 3.43 Mbit/s |
+| Prior build | −83 dBm | 2.73 | 139.3 KiB | 3.14 Mbit/s |
+| Prior build | −82 dBm | 3.70 | 141.4 KiB | 4.29 Mbit/s |
+| Packed DMA | −85 dBm | 0.43 | 135.7 KiB | 0.49 Mbit/s |
+
+The first packed run falls inside the spread between the prior-build runs. The last packed run had the weakest signal and slow snapshots as well as slow live video. These results show the spread in delivered FPS on this link.
+
+To isolate capture from the network, a temporary diagnostic build fetched and returned JPEG buffers directly on the ESP32 before starting Wi-Fi. The legacy DMA mode and packed mode each delivered **32 frames in about 5.12 seconds (6.25 fps)** on both passes, with no capture failures. Packed DMA used 25 KiB of DMA buffers versus 50 KiB in legacy mode.
+
 ## Reproduce the benchmark
 
-From the repository root, run the Python benchmark against the camera over the local network. Close any existing viewer before running it so each firmware serves a single live connection during the test.
+From the repository root, run the Python benchmark against the camera over the local network. Close existing viewers and pause other snapshot polling first. Each firmware serves one live client at a time. A second live request waits for the first one to close, and separate snapshot requests can pause the stream between frames.
 
 ```sh
 python tools/benchmark_camera.py CAMERA_IP --firmware m5stack --seconds 30 --snapshots 10
