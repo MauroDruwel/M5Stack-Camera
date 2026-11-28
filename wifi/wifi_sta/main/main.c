@@ -30,6 +30,8 @@ static const char* TAG = "camera";
 #endif
 
 #define MAX_STA_CONN  1
+#define STREAM_PORT 81
+#define SNAPSHOT_IDLE_BIT BIT0
 
 #define PART_BOUNDARY "123456789000000000000987654321"
 static const char* _STREAM_CONTENT_TYPE = "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
@@ -37,6 +39,8 @@ static const char* _STREAM_BOUNDARY = "\r\n--" PART_BOUNDARY "\r\n";
 static const char* _STREAM_PART = "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
 
 static EventGroupHandle_t s_wifi_event_group;
+static EventGroupHandle_t s_capture_events;
+static SemaphoreHandle_t s_capture_lock;
 static ip4_addr_t s_ip_addr;
 const int CONNECTED_BIT = BIT0;
 extern void led_brightness(int duty);
@@ -105,19 +109,27 @@ void app_main()
     wifi_init_softap();
 
     vTaskDelay(100 / portTICK_PERIOD_MS);
-    http_server_init();
+    ESP_ERROR_CHECK(http_server_init());
 #endif
 }
 
 #ifdef CAM_USE_WIFI
 
-esp_err_t jpg_httpd_handler(httpd_req_t *req){
+static camera_fb_t *capture_frame(void)
+{
+    xSemaphoreTake(s_capture_lock, portMAX_DELAY);
+    camera_fb_t *frame = esp_camera_fb_get();
+    xSemaphoreGive(s_capture_lock);
+    return frame;
+}
+
+static esp_err_t send_snapshot(httpd_req_t *req){
     camera_fb_t * fb = NULL;
     esp_err_t res = ESP_OK;
     size_t fb_len = 0;
     int64_t fr_start = esp_timer_get_time();
 
-    fb = esp_camera_fb_get();
+    fb = capture_frame();
     if (!fb) {
         ESP_LOGE(TAG, "Camera capture failed");
         httpd_resp_send_500(req);
@@ -138,6 +150,14 @@ esp_err_t jpg_httpd_handler(httpd_req_t *req){
     return res;
 }
 
+static esp_err_t jpg_httpd_handler(httpd_req_t *req)
+{
+    xEventGroupClearBits(s_capture_events, SNAPSHOT_IDLE_BIT);
+    esp_err_t result = send_snapshot(req);
+    xEventGroupSetBits(s_capture_events, SNAPSHOT_IDLE_BIT);
+    return result;
+}
+
 esp_err_t jpg_stream_httpd_handler(httpd_req_t *req){
     camera_fb_t * fb = NULL;
     esp_err_t res = ESP_OK;
@@ -155,10 +175,12 @@ esp_err_t jpg_stream_httpd_handler(httpd_req_t *req){
     }
 
     while(true){
-        fb = esp_camera_fb_get();
+        xEventGroupWaitBits(s_capture_events, SNAPSHOT_IDLE_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
+        fb = capture_frame();
         if (!fb) {
             ESP_LOGE(TAG, "Camera capture failed");
             res = ESP_FAIL;
+            break;
         } else {
             if(fb->format != PIXFORMAT_JPEG){
                 bool jpeg_converted = frame2jpg(fb, 80, &_jpg_buf, &_jpg_buf_len);
@@ -166,6 +188,7 @@ esp_err_t jpg_stream_httpd_handler(httpd_req_t *req){
                     ESP_LOGE(TAG, "JPEG compression failed");
                     esp_camera_fb_return(fb);
                     res = ESP_FAIL;
+                    break;
                 }
             } else {
                 _jpg_buf_len = fb->len;
@@ -203,12 +226,31 @@ esp_err_t jpg_stream_httpd_handler(httpd_req_t *req){
     return res;
 }
 
+static esp_err_t redirect_to_stream(httpd_req_t *req)
+{
+    char address[16];
+    char location[32];
+    ip4addr_ntoa_r(&s_ip_addr, address, sizeof(address));
+    snprintf(location, sizeof(location), "http://%s:%d/", address, STREAM_PORT);
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", location);
+    return httpd_resp_send(req, NULL, 0);
+}
+
 static esp_err_t http_server_init(){
-    httpd_handle_t server;
+    httpd_handle_t snapshot_server = NULL;
+    httpd_handle_t stream_server = NULL;
     httpd_uri_t jpeg_uri = {
         .uri = "/jpg",
         .method = HTTP_GET,
         .handler = jpg_httpd_handler,
+        .user_ctx = NULL
+    };
+
+    httpd_uri_t stream_redirect_uri = {
+        .uri = "/",
+        .method = HTTP_GET,
+        .handler = redirect_to_stream,
         .user_ctx = NULL
     };
 
@@ -219,11 +261,28 @@ static esp_err_t http_server_init(){
         .user_ctx = NULL
     };
 
-    httpd_config_t http_options = HTTPD_DEFAULT_CONFIG();
+    s_capture_lock = xSemaphoreCreateMutex();
+    s_capture_events = xEventGroupCreate();
+    if (s_capture_lock == NULL || s_capture_events == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+    xEventGroupSetBits(s_capture_events, SNAPSHOT_IDLE_BIT);
 
-    ESP_ERROR_CHECK(httpd_start(&server, &http_options));
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &jpeg_uri));
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server, &jpeg_stream_uri));
+    // A long-running MJPEG request occupies the server task that handles it.
+    // Run snapshots independently and give them priority when taking a frame.
+    httpd_config_t snapshot_options = HTTPD_DEFAULT_CONFIG();
+    snapshot_options.max_open_sockets = 2;
+    snapshot_options.task_priority++;
+    ESP_ERROR_CHECK(httpd_start(&snapshot_server, &snapshot_options));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(snapshot_server, &jpeg_uri));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(snapshot_server, &stream_redirect_uri));
+
+    httpd_config_t stream_options = HTTPD_DEFAULT_CONFIG();
+    stream_options.max_open_sockets = 2;
+    stream_options.server_port = STREAM_PORT;
+    stream_options.ctrl_port++;
+    ESP_ERROR_CHECK(httpd_start(&stream_server, &stream_options));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(stream_server, &jpeg_stream_uri));
 
     return ESP_OK;
 }
