@@ -606,7 +606,6 @@ static void IRAM_ATTR vsync_isr(void* arg)
 static void IRAM_ATTR camera_fb_done()
 {
     camera_fb_int_t * fb = NULL, * fb2 = NULL;
-    BaseType_t taskAwoken = 0;
 
     if(s_state->config.fb_count == 1) {
         xSemaphoreGive(s_state->frame_ready);
@@ -615,31 +614,22 @@ static void IRAM_ATTR camera_fb_done()
 
     fb = s_state->fb;
     if(!fb->ref && fb->len) {
-        //add reference
         fb->ref = 1;
-
-        //check if the queue is full
-        if(xQueueIsQueueFullFromISR(s_state->fb_out) == pdTRUE) {
-            //pop frame buffer from the queue
-            if(xQueueReceiveFromISR(s_state->fb_out, &fb2, &taskAwoken) == pdTRUE) {
-                //free the popped buffer
+        if(xQueueSend(s_state->fb_out, &fb, 0) != pdTRUE) {
+            if(xQueueReceive(s_state->fb_out, &fb2, 0) == pdTRUE) {
                 fb2->ref = 0;
                 fb2->len = 0;
-                //push the new frame to the end of the queue
-                xQueueSendFromISR(s_state->fb_out, &fb, &taskAwoken);
-            } else {
-                //queue is full and we could not pop a frame from it
             }
-        } else {
-            //push the new frame to the end of the queue
-            xQueueSendFromISR(s_state->fb_out, &fb, &taskAwoken);
+            // Retry even if the consumer took the old frame before we could.
+            if(xQueueSend(s_state->fb_out, &fb, 0) != pdTRUE) {
+                fb->ref = 0;
+                fb->len = 0;
+            }
         }
-    } else {
-        //frame was referenced or empty
     }
 
     //return buffers to be filled
-    while(xQueueReceiveFromISR(s_state->fb_in, &fb2, &taskAwoken) == pdTRUE) {
+    while(xQueueReceive(s_state->fb_in, &fb2, 0) == pdTRUE) {
         fb2->ref = 0;
         fb2->len = 0;
     }
@@ -679,32 +669,24 @@ static void IRAM_ATTR dma_finish_frame()
             //ets_printf("bad\n");
         } else {
             s_state->fb->len = s_state->dma_filtered_count * buf_len;
-            if(s_state->fb->len) {
-                //find the end marker for JPEG. Data after that can be discarded
-                if(s_state->fb->format == PIXFORMAT_JPEG){
-                    uint8_t * dptr = &s_state->fb->buf[s_state->fb->len - 1];
-                    while(dptr > s_state->fb->buf){
-                        if(dptr[0] == 0xFF && dptr[1] == 0xD9 && dptr[2] == 0x00 && dptr[3] == 0x00){
-                            dptr += 2;
-                            s_state->fb->len = dptr - s_state->fb->buf;
-                            if((s_state->fb->len & 0x1FF) == 0){
-                                s_state->fb->len += 1;
-                            }
-                            if((s_state->fb->len % 100) == 0){
-                                s_state->fb->len += 1;
-                            }
+            if(s_state->fb->format == PIXFORMAT_JPEG) {
+                // DMA can pad the last block. Publish only bytes through the EOI marker.
+                size_t end = s_state->fb->len;
+                const uint8_t *data = s_state->fb->buf;
+                s_state->fb->len = 0;
+                if(end <= s_state->fb->size) {
+                    for(; end >= 2; --end) {
+                        if(data[end - 2] == 0xFF && data[end - 1] == 0xD9) {
+                            s_state->fb->len = end;
                             break;
                         }
-                        dptr--;
                     }
                 }
-                //send out the frame
+            }
+            if(s_state->fb->len || s_state->config.fb_count > 1) {
                 camera_fb_done();
-            } else if(s_state->config.fb_count == 1){
-                //frame was empty?
-                i2s_start_bus();
             } else {
-                //ets_printf("empty\n");
+                i2s_start_bus();
             }
         }
     } else if(s_state->fb->len) {
@@ -956,7 +938,10 @@ esp_err_t camera_probe(const camera_config_t* config, camera_model_t* out_camera
     }
 
     ESP_LOGD(TAG, "Enabling XCLK output");
-    camera_enable_out_clock(config);
+    esp_err_t clock_error = camera_enable_out_clock(config);
+    if (clock_error != ESP_OK) {
+        return clock_error;
+    }
 
     ESP_LOGD(TAG, "Initializing SSCB");
     SCCB_Init(config->pin_sscb_sda, config->pin_sscb_scl);

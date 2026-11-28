@@ -15,8 +15,10 @@ static const char* TAG = "camera_xclk";
 esp_err_t xclk_timer_conf(int ledc_timer, int xclk_freq_hz)
 {
     ledc_timer_config_t timer_conf;
-    timer_conf.duty_resolution = 2;
-    timer_conf.freq_hz = xclk_freq_hz;
+    timer_conf.duty_resolution = LEDC_TIMER_1_BIT;
+    // The ESP32 LEDC driver rounds its divider down. Stay below the OV2640's
+    // 24 MHz input limit at the highest setting (23.98 MHz actual).
+    timer_conf.freq_hz = xclk_freq_hz == 24000000 ? 23980000 : xclk_freq_hz;
     timer_conf.speed_mode = LEDC_HIGH_SPEED_MODE;
 #if ESP_IDF_VERSION_MAJOR >= 4
     timer_conf.clk_cfg = LEDC_AUTO_CLK;
@@ -45,7 +47,7 @@ esp_err_t camera_enable_out_clock(camera_config_t* config)
     ch_conf.channel = config->ledc_channel;
     ch_conf.intr_type = LEDC_INTR_DISABLE;
     ch_conf.timer_sel = config->ledc_timer;
-    ch_conf.duty = 2;
+    ch_conf.duty = 1; // Half of the two counts in a one-bit period.
     ch_conf.hpoint = 0;
     err = ledc_channel_config(&ch_conf);
     if (err != ESP_OK) {
