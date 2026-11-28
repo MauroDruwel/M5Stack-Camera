@@ -43,9 +43,9 @@ The original `http://CAMERA_IP/` stream URL redirects to port 81. The CameraWebS
 
 ## Performance
 
-The default M5Camera B build uses the original 160 MHz CPU and 10 MHz sensor input clock, with Wi-Fi modem sleep enabled. The camera DMA filter runs on core 0 and the Wi-Fi and HTTP tasks run on core 1. The HTTP handler sends the sensor's own JPEG and writes the multipart header into reserved space before the image, so each frame needs one HTTP chunk and the JPEG itself stays in place. The driver holds one queued frame, and the live stream pauses between frames to let snapshots finish.
+The default M5Camera B build uses ESP-IDF 4.0.4's Release (`-Os`) compiler profile, rather than Debug (`-Og`), with the original 160 MHz CPU and 10 MHz sensor input clock. Wi-Fi modem sleep stays enabled. The camera DMA filter runs on core 0 and the Wi-Fi and HTTP tasks run on core 1. The HTTP handler sends the sensor's own JPEG and writes the multipart header into reserved space before the image, so each frame needs one HTTP chunk and the JPEG itself stays in place. The driver holds one queued frame, and the live stream pauses between frames to let snapshots finish.
 
-At the default clock, the OV2640's packed I2S FIFO mode puts two JPEG samples into each DMA word. At 1600 × 1200 this cuts DMA buffer memory from **50 KiB to 25 KiB**. There are still two JPEG frame buffers. The application image is about **10 KiB smaller** than the prior snapshot-priority build at the same clocks. To troubleshoot a different sensor revision, disable **Pack two OV2640 JPEG samples per DMA word** in `idf.py menuconfig`.
+At the default clock, the OV2640's packed I2S FIFO mode puts two JPEG samples into each DMA word. At 1600 × 1200 this cuts DMA buffer memory from **50 KiB to 25 KiB**. The build still uses two JPEG frame buffers. The Release application image is **714,528 bytes**, 82,304 bytes smaller than the previous 796,832-byte Debug build. To troubleshoot a different sensor revision, disable **Pack two OV2640 JPEG samples per DMA word** in `idf.py menuconfig`.
 
 ### Hardware comparison
 
@@ -60,6 +60,14 @@ One M5Camera B was tested at 1600 × 1200, JPEG quantization 10, 160 MHz CPU, 10
 Association RSSI ranged from −77 to −71 dBm. JPEG sizes differed with the same quantization setting, so these runs describe observed performance on this camera and network. The DMA allocation and firmware-size reductions are independent of the scene.
 
 A separate 60-second run of this fork delivered **340 valid frames (5.66 fps)** and **20/20 snapshots** while the stream was open. The legacy DMA option was also tested on the same camera.
+
+### Release build and capture limit
+
+The old Debug (`-Og`) build and the new Release (`-Os`) build both captured **32 frames in 5.12 seconds (6.25 fps)** in a sensor-only test before Wi-Fi started. In two live tests, Debug measured 6.11 fps at −79 dBm and Release measured 6.02 fps at −85 dBm. Both produced valid 1600 × 1200 JPEGs with matching quantization-table fingerprints. This did not show a live-FPS gain from `-Os`; it did produce a smaller application image. At the current 10 MHz sensor clock, capture itself is already at 6.25 fps.
+
+Recent 25-second Release runs with a more detailed scene delivered about **5 fps** over Wi-Fi while 5/5 concurrent snapshots succeeded. The signal was −81 to −83 dBm, the median JPEG was 75–76 KiB, and the measured JPEG payload was about 3.1 Mbit/s. Other runs with smaller JPEGs delivered about 6.2 fps. That spread tracks the amount of JPEG data and the wireless link; the quantization tables and configured quality stayed the same.
+
+I tested several alternatives at the same CPU and sensor clocks. A 16 KiB TCP send buffer matched the 10 KiB default at about 6.2 fps in the smaller-JPEG scene. A 32 KiB buffer fell to 3.14 fps and made snapshots take about 5 seconds, so the default remains 10 KiB. Disabling Wi-Fi modem sleep did not improve FPS. Three camera frame buffers and pinning HTTP to core 0 also failed to improve throughput; the firmware keeps two buffers and HTTP on core 1.
 
 ### Repeat comparison with larger frames
 
