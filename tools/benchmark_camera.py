@@ -109,6 +109,7 @@ def measure_concurrent(host, live_path, snapshot_path, expected, count):
     changed = threading.Condition()
     stop = threading.Event()
     frames, stream_error = 0, None
+    frame_times = []
     samples, failures = [], []
 
     def drain_stream():
@@ -119,6 +120,7 @@ def measure_concurrent(host, live_path, snapshot_path, expected, count):
                     validate(read_frame(response), expected)
                     with changed:
                         frames += 1
+                        frame_times.append(time.monotonic())
                         changed.notify()
         except (OSError, EOFError, ValueError, RuntimeError, http.client.HTTPException) as error:
             with changed:
@@ -132,6 +134,7 @@ def measure_concurrent(host, live_path, snapshot_path, expected, count):
             changed.wait_for(lambda: frames or stream_error, 2 * TIMEOUT)
             if not frames:
                 raise RuntimeError(stream_error or "live stream never delivered a frame")
+        measurement_start = time.monotonic()
         for attempt in range(1, count + 1):
             start = time.monotonic()
             try:
@@ -144,6 +147,16 @@ def measure_concurrent(host, live_path, snapshot_path, expected, count):
             except (OSError, EOFError, ValueError, RuntimeError, http.client.HTTPException) as error:
                 failures.append(f"snapshot {attempt}: {error}")
             time.sleep(0.3)
+        measurement_end = time.monotonic()
+        with changed:
+            concurrent_frames = [timestamp for timestamp in frame_times
+                                 if measurement_start <= timestamp <= measurement_end]
+        concurrent_gaps = sorted((b - a) * 1000
+                                 for a, b in zip(concurrent_frames, concurrent_frames[1:]))
+        concurrent_p95_gap = (
+            round(concurrent_gaps[math.ceil(0.95 * len(concurrent_gaps)) - 1])
+            if concurrent_gaps else None
+        )
         with changed:
             previous = frames
             changed.wait_for(lambda: frames > previous or stream_error, TIMEOUT)
@@ -152,6 +165,10 @@ def measure_concurrent(host, live_path, snapshot_path, expected, count):
         stop.set()
         worker.join(TIMEOUT + 1)
     return {
+        "concurrent_fps": round(len(concurrent_frames) / (measurement_end - measurement_start), 2),
+        "concurrent_frames": len(concurrent_frames),
+        "concurrent_seconds": round(measurement_end - measurement_start, 2),
+        "concurrent_p95_frame_gap_ms": concurrent_p95_gap,
         "snapshots_received": len(samples),
         "snapshots_requested": count,
         "median_snapshot_ms": round(1000 * statistics.median(samples)) if samples else None,
@@ -193,6 +210,11 @@ def main():
               f"JPEG payload {stream['jpeg_payload_mbps']} Mbit/s")
         if stream["p95_frame_gap_ms"] is not None:
             print(f"Live frame gap, 95th percentile: {stream['p95_frame_gap_ms']} ms")
+        if concurrent["concurrent_p95_frame_gap_ms"] is not None:
+            print(f"Live during snapshots: {concurrent['concurrent_fps']:.2f} fps, "
+                  f"{concurrent['concurrent_frames']} frames in "
+                  f"{concurrent['concurrent_seconds']:.2f} s; "
+                  f"95th percentile gap {concurrent['concurrent_p95_frame_gap_ms']} ms")
         print(f"Snapshots while live: {concurrent['snapshots_received']}/{args.snapshots}")
         if concurrent["median_snapshot_ms"] is not None:
             print(f"Snapshot latency: {concurrent['median_snapshot_ms']} ms median, "
