@@ -47,6 +47,20 @@ The default M5Camera B build uses the original 160 MHz CPU and 10 MHz sensor inp
 
 At the default clock, the OV2640's packed I2S FIFO mode puts two JPEG samples into each DMA word. At 1600 × 1200 this cuts DMA buffer memory from **50 KiB to 25 KiB**. There are still two JPEG frame buffers. The application image is about **10 KiB smaller** than the prior snapshot-priority build at the same clocks. To troubleshoot a different sensor revision, disable **Pack two OV2640 JPEG samples per DMA word** in `idf.py menuconfig`.
 
+### Hardware comparison
+
+One M5Camera B was tested at 1600 × 1200, JPEG quantization 10, 160 MHz CPU, 10 MHz XCLK, two JPEG frame buffers, and Wi-Fi modem sleep enabled. Each run measured 30 seconds of live video and then requested ten full-resolution JPEGs while a live stream stayed open.
+
+| Firmware | Live fps | Median JPEG | Median snapshot latency | Snapshots received |
+| --- | ---: | ---: | ---: | ---: |
+| Prior snapshot-priority build | 6.26 | 50.9 KiB | 346 ms | 10/10 |
+| This fork with packed DMA | 5.99 | 69.5 KiB | 326 ms | 10/10 |
+| CameraWebServer (Arduino-ESP32 3.3.3) | 3.53 | 77.4 KiB | 415 ms | 10/10 |
+
+Association RSSI ranged from −77 to −71 dBm. JPEG sizes differed with the same quantization setting, so these runs describe observed performance on this camera and network. The DMA allocation and firmware-size reductions are independent of the scene.
+
+A separate 60-second run of this fork delivered **340 valid frames (5.66 fps)** and **20/20 snapshots** while the stream was open. The legacy DMA option was also tested on the same camera.
+
 ## Reproduce the benchmark
 
 From the repository root, run the Python benchmark against the camera over the local network. Close any existing viewer before running it so each firmware serves a single live connection during the test.
