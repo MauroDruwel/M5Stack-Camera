@@ -17,4 +17,42 @@ config M5_CAMERA_F_BOARD
     bool "M5-Camera F"
 endchoice
 
+choice M5CAM_RESOLUTION
+    prompt "JPEG resolution"
+    default M5CAM_UXGA if M5_CAMERA_B_BOARD && ESP32_SPIRAM_SUPPORT
+    default M5CAM_SVGA
+
+config M5CAM_UXGA
+    bool "1600 x 1200"
+    depends on ESP32_SPIRAM_SUPPORT
+
+config M5CAM_SVGA
+    bool "800 x 600"
+endchoice
+
+config M5CAM_JPEG_QUALITY
+    int "JPEG quantization (lower is higher quality)"
+    range 10 30
+    default 10 if M5_CAMERA_B_BOARD && ESP32_SPIRAM_SUPPORT
+    default 15
+
+config M5CAM_XCLK_MHZ
+    int "Camera input clock (MHz)"
+    range 10 20
+    default 10
+
+config M5CAM_FRAME_BUFFERS
+    int "JPEG frame buffers"
+    range 2 3 if ESP32_SPIRAM_SUPPORT
+    range 2 2 if !ESP32_SPIRAM_SUPPORT
+    default 2
+
+config M5CAM_PACKED_JPEG_DMA
+    bool "Pack two OV2640 JPEG samples per DMA word"
+    depends on M5_CAMERA_B_BOARD && M5CAM_XCLK_MHZ = 10
+    default y
+    help
+        Use the packed I2S FIFO mode on the M5Camera B at its default 10 MHz
+        sensor clock. Disable this to use the legacy one-sample DMA layout.
+
 endmenu

@@ -1,363 +1,79 @@
-# Camera unit description
+# M5Stack Camera for OctoPrint
 
-English | [中文](https://github.com/m5stack/m5stack-cam-psram/blob/master/README_zh_CN.md)
+Firmware for the **M5Camera B with an ESP32, OV2640, and PSRAM**. Put it on the same Wi-Fi network as OctoPrint to get a live MJPEG stream and full-resolution JPEG snapshots. Snapshot requests take priority while a live viewer is connected, so watching a print does not block timelapse capture.
 
-## Note
+## Build and flash
 
-Now, M5Stack has four types of camera units, there are respectively [ESP32CAM](https://docs.m5stack.com/#/en/unit/esp32cam), [M5Camera (A Model)](https://docs.m5stack.com/#/en/unit/m5camera), [M5Camera (B Model)](https://docs.m5stack.com/#/en/unit/m5camera), M5CameraX, [M5CameraF](https://docs.m5stack.com/#/en/unit/m5camera_f).
+1. Install and activate **ESP-IDF v4.0.4**, the toolchain used to build this firmware. Then clone the fork and open the station-mode project. [ESP-IDF v4.0.4 setup](https://docs.espressif.com/projects/esp-idf/en/v4.0.4/get-started/index.html)
 
-<img src="img/camera_boards.png">
+   ```sh
+   git clone https://github.com/MauroDruwel/M5Stack-Camera.git
+   cd M5Stack-Camera/wifi/wifi_sta
+   ```
 
-The main differences between these cameras are **memory**, **interface**, **lens**, **optional hardware** and **camera shell**。
+2. Copy the Wi-Fi configuration template and enter your network name and password in the local copy. Keep the local file and any binaries built with it private.
 
-## Firmware description
+   ```sh
+   cp main/wifi_credentials.example.h main/wifi_credentials.h
+   ```
 
-The code for this repository is for these boards, and each folder corresponds to a function.
+   In PowerShell, use `Copy-Item main/wifi_credentials.example.h main/wifi_credentials.h`.
 
-- [mpu6050](https://github.com/m5stack/m5stack-cam-psram/tree/master/mpu6050) -> Gyro routine after soldering MPU6050 chip (idf-3.3)
+3. To change the camera settings, run `idf.py menuconfig` and open **Camera model**. The menu exposes the board, JPEG resolution, JPEG quantization, camera input clock (XCLK), and frame buffer count. With PSRAM enabled, the M5Camera B defaults to 1600 × 1200, JPEG quantization 10, 10 MHz XCLK, and two frame buffers. Lower JPEG quantization values retain more detail.
 
-- [qr](https://github.com/m5stack/m5stack-cam-psram/tree/master/qr) -> QR code recognition (idf-3.3)
+4. Connect the camera over USB. Check the serial port before flashing if another ESP device is connected. Replace `PORT` with the camera's port, such as `COM4` or `/dev/ttyUSB0`.
 
-- [uart](https://github.com/m5stack/m5stack-cam-psram/tree/master/uart) -> 与 [M5Core](https://docs.m5stack.com/#/zh_CN/core/basic) Routine for serial communication (idf-3.3)
+   ```sh
+   idf.py build
+   idf.py -p PORT flash monitor
+   ```
 
-- [wifi](https://github.com/m5stack/m5stack-cam-psram/tree/master/wifi) -> Routine for transferring images (idf-4.0)
+5. Find the camera's address in the `got ip:` message. The camera uses 2.4 GHz Wi-Fi.
 
-- [face_recognize](https://github.com/m5stack/m5stack-cam-psram/tree/master/face_recognize) -> Face recognition routine (idf-3.3)
+## Connect OctoPrint
 
-**Please note that before compiling the downloaded code, you need to do the following to configure the appropriate board.**
+In **Settings → Classic Webcam**, enter these URLs with the IP address from the serial monitor.
 
-Step 1：build an ESP-IDF development environment
+| Classic Webcam field | URL |
+| --- | --- |
+| Stream URL | `http://CAMERA_IP:81/` |
+| Snapshot URL | `http://CAMERA_IP/jpg` |
 
-- [https://docs.espressif.com/projects/esp-idf/en/latest/get-started/index.html](https://docs.espressif.com/projects/esp-idf/en/latest/get-started/index.html)
+The original `http://CAMERA_IP/` stream URL redirects to port 81. The CameraWebServer-compatible aliases are `http://CAMERA_IP:81/stream` for live view and `http://CAMERA_IP/capture` for snapshots. Open the snapshot URL to check that the camera returns a JPEG, then set up timelapse capture in OctoPrint. [OctoPrint webcam configuration](https://github.com/OctoPrint/octoprint-docker/blob/master/README.md)
 
-Step 2：After setting up the ESP-IDF environment, execute `make menuconfig` in the terminal.
+## Performance
 
-Step 3：Configure camera model
+The default M5Camera B build uses the original 160 MHz CPU and 10 MHz sensor input clock, with Wi-Fi modem sleep enabled. The camera DMA filter runs on core 0 and the Wi-Fi and HTTP tasks run on core 1. The HTTP handler sends the sensor's own JPEG and writes the multipart header into reserved space before the image, so each frame needs one HTTP chunk and the JPEG itself stays in place. The driver holds one queued frame, and the live stream pauses between frames to let snapshots finish.
 
-<img src="https://github.com/zhouyangyale/m5stack-cam-psram/blob/master/img/board.png">
+At the default clock, the OV2640's packed I2S FIFO mode puts two JPEG samples into each DMA word. At 1600 × 1200 this cuts DMA buffer memory from **50 KiB to 25 KiB**. There are still two JPEG frame buffers. The application image is about **10 KiB smaller** than the prior snapshot-priority build at the same clocks. To troubleshoot a different sensor revision, disable **Pack two OV2640 JPEG samples per DMA word** in `idf.py menuconfig`.
 
-<img src="https://github.com/zhouyangyale/m5stack-cam-psram/blob/master/img/board_.png">
+### Hardware comparison
 
-Step 4：Open psram
+One M5Camera B was tested at 1600 × 1200, JPEG quantization 10, 160 MHz CPU, 10 MHz XCLK, two JPEG frame buffers, and Wi-Fi modem sleep enabled. Each run measured 30 seconds of live video and then requested ten full-resolution JPEGs while a live stream stayed open.
 
-<img src="https://github.com/zhouyangyale/m5stack-cam-psram/blob/master/img/spi.png">
+| Firmware | Live fps | Median JPEG | Median snapshot latency | Snapshots received |
+| --- | ---: | ---: | ---: | ---: |
+| Prior snapshot-priority build | 6.26 | 50.9 KiB | 346 ms | 10/10 |
+| This fork with packed DMA | 5.99 | 69.5 KiB | 326 ms | 10/10 |
+| CameraWebServer (Arduino-ESP32 3.3.3) | 3.53 | 77.4 KiB | 415 ms | 10/10 |
 
-<img src="https://github.com/zhouyangyale/m5stack-cam-psram/blob/master/img/ignore.png">
+Association RSSI ranged from −77 to −71 dBm. JPEG sizes differed with the same quantization setting, so these runs describe observed performance on this camera and network. The DMA allocation and firmware-size reductions are independent of the scene.
 
-Step 5：In the terminal Terminal, execute `make` to ensure that the compilation is correct
+A separate 60-second run of this fork delivered **340 valid frames (5.66 fps)** and **20/20 snapshots** while the stream was open. The legacy DMA option was also tested on the same camera.
 
-Step 6：In the terminal Terminal, execute `make flash` to download the program.
+## Reproduce the benchmark
 
-Step 7：In the terminal terminal, execute `make monitor` to open the serial port monitoring.
+From the repository root, run the Python benchmark against the camera over the local network. Close any existing viewer before running it so each firmware serves a single live connection during the test.
 
-### Comparison of different versions of cameras
-
-The picture below is their comparison table. (Note: Because the interface has many different pins, so I have made a separate table to compare.)
-
-- If you want to **view** the detailed defference with them, please click [here](https://shimo.im/sheets/gP96C8YTdyjGgKQC).
-
-- If you want to **download** the detailed defference with them, please click [here](https://github.com/m5stack/M5-Schematic/blob/master/Units/m5camera/M5%20Camera%20Detailed%20Comparison.xlsx).
-
-<img src="https://m5stack.oss-cn-shenzhen.aliyuncs.com/image/m5-docs_table/camera_comparison/camera_main_comparison_en.png">
-
-#### The picture of A model and B model
-
-<img src="https://m5stack.oss-cn-shenzhen.aliyuncs.com/image/m5-docs_table/camera_comparison/diff_A_B.png">
-
-### Interface Comparison
-
-<img src="https://m5stack.oss-cn-shenzhen.aliyuncs.com/image/m5-docs_table/camera_comparison/CameraPinComparison_en.png">
-
-#### Interface Difference
-
-The following table shows interface difference between those camera boads based on the `Interface Comparison` table.
-
-<img src="https://m5stack.oss-cn-shenzhen.aliyuncs.com/image/m5-docs_table/camera_comparison/CameraPinDifference_en.png">
-
-## Important to Remember
-
-- Except when using CIF or lower resolution with JPEG, the driver requires PSRAM to be installed and activated.
-- Using YUV or RGB puts a lot of strain on the chip because writing to PSRAM is not particularly fast. The result is that image data might be missing. This is particularly true if WiFi is enabled. If you need RGB data, it is recommended that JPEG is captured and then turned into RGB using `fmt2rgb888` or `fmt2bmp`/`frame2bmp`.
-- When 1 frame buffer is used, the driver will wait for the current frame to finish (VSYNC) and start I2S DMA. After the frame is acquired, I2S will be stopped and the frame buffer returned to the application. This approach gives more control over the system, but results in longer time to get the frame.
-- When 2 or more frame bufers are used, I2S is running in continuous mode and each frame is pushed to a queue that the application can access. This approach puts more strain on the CPU/Memory, but allows for double the frame rate. Please use only with JPEG.
-
-## Installation Instructions
-
-- Clone or download and extract the repository to the components folder of your ESP-IDF project
-- `Make`
-
-## API
-
-### Get img data
-
-```c
-camera_fb_t * fb = NULL;
-// will get a img frame
-fb = esp_camera_fb_get();
-// img buf
-uint8_t *buf = fb->buf;
-// img buf len
-unit32_t buf_len = fb->len;
-
-/* --- do some something --- */
-
-// need return img buf
-esp_camera_fb_return(fb);
+```sh
+python tools/benchmark_camera.py CAMERA_IP --firmware m5stack --seconds 30 --snapshots 10
+python tools/benchmark_camera.py CAMERA_IP --firmware camerawebserver --seconds 30 --snapshots 10
 ```
 
-### Set ov2640 config
+Run the second command with Espressif CameraWebServer installed. To match the fork's defaults, select `CAMERA_MODEL_M5STACK_V2_PSRAM`, enable PSRAM, set the post-initialization frame size to UXGA, set the sensor clock to 10 MHz, enable Wi-Fi sleep, and select a 160 MHz CPU. Keep the camera position, lighting, Wi-Fi access point, and JPEG quantization fixed across both runs. Record the firmware version and RSSI alongside the results. To test SVGA, configure both firmwares for that resolution and pass `--resolution 800x600`. Add `--json` to write machine-readable results to standard output. [CameraWebServer from Arduino-ESP32 3.3.3](https://github.com/espressif/arduino-esp32/tree/3.3.3/libraries/ESP32/examples/Camera/CameraWebServer)
 
-```c
-sensor_t *s = esp_camera_sensor_get();
-s->set_framesize(s, FRAMESIZE_VGA);
-s->set_quality(s, 10);
-...
-```
+## Compatibility and original examples
 
-Detailed view [sensor.h](components/esp32-camera/driver/include/sensor.h)
+The OctoPrint firmware and hardware measurements in this fork target the M5Camera B. The original repository also includes ESP32-Camera, M5Camera A, M5Camera X, and M5Camera F configurations with different pin assignments. Check your board revision before building. [M5Stack camera board comparison](https://github.com/m5stack/M5-Schematic/blob/master/Units/m5camera/CameraComparison_en.md)
 
-## Examples
-
-### Initialization
-
-```c
-#include "esp_camera.h"
-
-static camera_config_t camera_config = {
-    .pin_reset = CAM_PIN_RESET,
-    .pin_xclk = CAM_PIN_XCLK,
-    .pin_sscb_sda = CAM_PIN_SIOD,
-    .pin_sscb_scl = CAM_PIN_SIOC,
-
-    .pin_d7 = CAM_PIN_D7,
-    .pin_d6 = CAM_PIN_D6,
-    .pin_d5 = CAM_PIN_D5,
-    .pin_d4 = CAM_PIN_D4,
-    .pin_d3 = CAM_PIN_D3,
-    .pin_d2 = CAM_PIN_D2,
-    .pin_d1 = CAM_PIN_D1,
-    .pin_d0 = CAM_PIN_D0,
-    .pin_vsync = CAM_PIN_VSYNC,
-    .pin_href = CAM_PIN_HREF,
-    .pin_pclk = CAM_PIN_PCLK,
-
-    //XCLK 20MHz or 10MHz
-    .xclk_freq_hz = 20000000,
-    .ledc_timer = LEDC_TIMER_0,
-    .ledc_channel = LEDC_CHANNEL_0,
-
-    .pixel_format = PIXFORMAT_JPEG,//YUV422,GRAYSCALE,RGB565,JPEG
-    .frame_size = FRAMESIZE_UXGA,//QQVGA-UXGA Do not use sizes above QVGA when not JPEG
-
-    .jpeg_quality = 12, //0-63 lower number means higher quality
-    .fb_count = 1 //if more than one, i2s runs in continuous mode. Use only with JPEG
-};
-
-esp_err_t camera_init(){
-    //power up the camera if PWDN pin is defined
-    if(CAM_PIN_PWDN != -1){
-        pinMode(CAM_PIN_PWDN, OUTPUT);
-        digitalWrite(CAM_PIN_PWDN, LOW);
-    }
-
-    //initialize the camera
-    esp_err_t err = esp_camera_init(&camera_config);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Camera Init Failed");
-        return err;
-    }
-
-    return ESP_OK;
-}
-
-esp_err_t camera_capture(){
-    //acquire a frame
-    camera_fb_t * fb = esp_camera_fb_get();
-    if (!fb) {
-        ESP_LOGE(TAG, "Camera Capture Failed");
-        return ESP_FAIL;
-    }
-    //replace this with your own function
-    process_image(fb->width, fb->height, fb->format, fb->buf, fb->len);
-
-    //return the frame buffer back to the driver for reuse
-    esp_camera_fb_return(fb);
-    return ESP_OK;
-}
-```
-
-### JPEG HTTP Capture
-
-```c
-#include "esp_camera.h"
-#include "esp_http_server.h"
-#include "esp_timer.h"
-
-typedef struct {
-        httpd_req_t *req;
-        size_t len;
-} jpg_chunking_t;
-
-static size_t jpg_encode_stream(void * arg, size_t index, const void* data, size_t len){
-    jpg_chunking_t *j = (jpg_chunking_t *)arg;
-    if(!index){
-        j->len = 0;
-    }
-    if(httpd_resp_send_chunk(j->req, (const char *)data, len) != ESP_OK){
-        return 0;
-    }
-    j->len += len;
-    return len;
-}
-
-esp_err_t jpg_httpd_handler(httpd_req_t *req){
-    camera_fb_t * fb = NULL;
-    esp_err_t res = ESP_OK;
-    size_t fb_len = 0;
-    int64_t fr_start = esp_timer_get_time();
-
-    fb = esp_camera_fb_get();
-    if (!fb) {
-        ESP_LOGE(TAG, "Camera capture failed");
-        httpd_resp_send_500(req);
-        return ESP_FAIL;
-    }
-    res = httpd_resp_set_type(req, "image/jpeg");
-    if(res == ESP_OK){
-        res = httpd_resp_set_hdr(req, "Content-Disposition", "inline; filename=capture.jpg");
-    }
-
-    if(res == ESP_OK){
-        if(fb->format == PIXFORMAT_JPEG){
-            fb_len = fb->len;
-            res = httpd_resp_send(req, (const char *)fb->buf, fb->len);
-        } else {
-            jpg_chunking_t jchunk = {req, 0};
-            res = frame2jpg_cb(fb, 80, jpg_encode_stream, &jchunk)?ESP_OK:ESP_FAIL;
-            httpd_resp_send_chunk(req, NULL, 0);
-            fb_len = jchunk.len;
-        }
-    }
-    esp_camera_fb_return(fb);
-    int64_t fr_end = esp_timer_get_time();
-    ESP_LOGI(TAG, "JPG: %uKB %ums", (uint32_t)(fb_len/1024), (uint32_t)((fr_end - fr_start)/1000));
-    return res;
-}
-```
-
-### JPEG HTTP Stream
-
-```c
-#include "esp_camera.h"
-#include "esp_http_server.h"
-#include "esp_timer.h"
-
-#define PART_BOUNDARY "123456789000000000000987654321"
-static const char* _STREAM_CONTENT_TYPE = "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
-static const char* _STREAM_BOUNDARY = "\r\n--" PART_BOUNDARY "\r\n";
-static const char* _STREAM_PART = "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
-
-esp_err_t jpg_stream_httpd_handler(httpd_req_t *req){
-    camera_fb_t * fb = NULL;
-    esp_err_t res = ESP_OK;
-    size_t _jpg_buf_len;
-    uint8_t * _jpg_buf;
-    char * part_buf[64];
-    static int64_t last_frame = 0;
-    if(!last_frame) {
-        last_frame = esp_timer_get_time();
-    }
-
-    res = httpd_resp_set_type(req, _STREAM_CONTENT_TYPE);
-    if(res != ESP_OK){
-        return res;
-    }
-
-    while(true){
-        fb = esp_camera_fb_get();
-        if (!fb) {
-            ESP_LOGE(TAG, "Camera capture failed");
-            res = ESP_FAIL;
-        } else {
-            if(fb->format != PIXFORMAT_JPEG){
-                bool jpeg_converted = frame2jpg(fb, 80, &_jpg_buf, &_jpg_buf_len);
-                if(!jpeg_converted){
-                    ESP_LOGE(TAG, "JPEG compression failed");
-                    esp_camera_fb_return(fb);
-                    res = ESP_FAIL;
-                }
-            } else {
-                _jpg_buf_len = fb->len;
-                _jpg_buf = fb->buf;
-            }
-        }
-        if(res == ESP_OK){
-            size_t hlen = snprintf((char *)part_buf, 64, _STREAM_PART, _jpg_buf_len);
-
-            res = httpd_resp_send_chunk(req, (const char *)part_buf, hlen);
-        }
-        if(res == ESP_OK){
-            res = httpd_resp_send_chunk(req, (const char *)_jpg_buf, _jpg_buf_len);
-        }
-        if(res == ESP_OK){
-            res = httpd_resp_send_chunk(req, _STREAM_BOUNDARY, strlen(_STREAM_BOUNDARY));
-        }
-        if(fb->format != PIXFORMAT_JPEG){
-            free(_jpg_buf);
-        }
-        esp_camera_fb_return(fb);
-        if(res != ESP_OK){
-            break;
-        }
-        int64_t fr_end = esp_timer_get_time();
-        int64_t frame_time = fr_end - last_frame;
-        last_frame = fr_end;
-        frame_time /= 1000;
-        ESP_LOGI(TAG, "MJPG: %uKB %ums (%.1ffps)",
-            (uint32_t)(_jpg_buf_len/1024),
-            (uint32_t)frame_time, 1000.0 / (uint32_t)frame_time);
-    }
-
-    last_frame = 0;
-    return res;
-}
-```
-
-### BMP HTTP Capture
-
-```c
-#include "esp_camera.h"
-#include "esp_http_server.h"
-#include "esp_timer.h"
-
-esp_err_t bmp_httpd_handler(httpd_req_t *req){
-    camera_fb_t * fb = NULL;
-    esp_err_t res = ESP_OK;
-    int64_t fr_start = esp_timer_get_time();
-
-    fb = esp_camera_fb_get();
-    if (!fb) {
-        ESP_LOGE(TAG, "Camera capture failed");
-        httpd_resp_send_500(req);
-        return ESP_FAIL;
-    }
-
-    uint8_t * buf = NULL;
-    size_t buf_len = 0;
-    bool converted = frame2bmp(fb, &buf, &buf_len);
-    esp_camera_fb_return(fb);
-    if(!converted){
-        ESP_LOGE(TAG, "BMP conversion failed");
-        httpd_resp_send_500(req);
-        return ESP_FAIL;
-    }
-
-    res = httpd_resp_set_type(req, "image/x-windows-bmp")
-       || httpd_resp_set_hdr(req, "Content-Disposition", "inline; filename=capture.bmp")
-       || httpd_resp_send(req, (const char *)buf, buf_len);
-    free(buf);
-    int64_t fr_end = esp_timer_get_time();
-    ESP_LOGI(TAG, "BMP: %uKB %ums", (uint32_t)(buf_len/1024), (uint32_t)((fr_end - fr_start)/1000));
-    return res;
-}
-```
+The original examples remain available for [Wi-Fi access point mode](wifi/wifi_ap/README.md), [UART](uart), [QR recognition](qr), [face recognition](face_recognize), [face and QR recognition](face_qr), and the [MPU6050](mpu6050). The binary files shipped with those examples are from upstream. Build the station-mode project from source for the OctoPrint firmware described here. [Original English documentation](README.upstream.md) · [Original Chinese documentation](README_zh_CN.md)

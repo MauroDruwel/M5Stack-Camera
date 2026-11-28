@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
@@ -16,36 +17,30 @@
 #include "esp_http_server.h"
 #include "config.h"
 
-static const char* TAG = "camera";
-#define CAM_USE_WIFI
-
-#if 0
-#define ESP_WIFI_SSID "M5Psram_Cam"
-#define ESP_WIFI_PASS ""
+#if __has_include("wifi_credentials.h")
+#include "wifi_credentials.h"
 #else
-
-#define ESP_WIFI_SSID "WIFI-NAME"
-#define ESP_WIFI_PASS "WIFI-PASSWORD"
-
+#include "wifi_credentials.example.h"
 #endif
 
-#define MAX_STA_CONN  1
+static const char* TAG = "camera";
+#define CAM_USE_WIFI
 #define STREAM_PORT 81
 #define SNAPSHOT_IDLE_BIT BIT0
 
 #define PART_BOUNDARY "123456789000000000000987654321"
 static const char* _STREAM_CONTENT_TYPE = "multipart/x-mixed-replace;boundary=" PART_BOUNDARY;
-static const char* _STREAM_BOUNDARY = "\r\n--" PART_BOUNDARY "\r\n";
-static const char* _STREAM_PART = "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
+static const char* _STREAM_PART =
+    "\r\n--" PART_BOUNDARY "\r\n"
+    "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
 
-static EventGroupHandle_t s_wifi_event_group;
 static EventGroupHandle_t s_capture_events;
 static SemaphoreHandle_t s_capture_lock;
 static ip4_addr_t s_ip_addr;
-const int CONNECTED_BIT = BIT0;
 extern void led_brightness(int duty);
 static camera_config_t camera_config = {
     .pin_reset = CAM_PIN_RESET,
+    .pin_pwdn = -1,
     .pin_xclk = CAM_PIN_XCLK,
     .pin_sscb_sda = CAM_PIN_SIOD,
     .pin_sscb_scl = CAM_PIN_SIOC,
@@ -62,16 +57,18 @@ static camera_config_t camera_config = {
     .pin_href = CAM_PIN_HREF,
     .pin_pclk = CAM_PIN_PCLK,
 
-    //XCLK 20MHz or 10MHz
-    .xclk_freq_hz = CAM_XCLK_FREQ,
+    .xclk_freq_hz = CONFIG_M5CAM_XCLK_MHZ * 1000000,
     .ledc_timer = LEDC_TIMER_0,
     .ledc_channel = LEDC_CHANNEL_0,
 
-    .pixel_format = PIXFORMAT_JPEG,//YUV422,GRAYSCALE,RGB565,JPEG
-    .frame_size = FRAMESIZE_SVGA,//QQVGA-UXGA Do not use sizes above QVGA when not JPEG
-
-    .jpeg_quality = 15, //0-63 lower number means higher quality
-    .fb_count = 2 //if more than one, i2s runs in continuous mode. Use only with JPEG
+    .pixel_format = PIXFORMAT_JPEG,
+#if CONFIG_M5CAM_UXGA
+    .frame_size = FRAMESIZE_UXGA,
+#else
+    .frame_size = FRAMESIZE_SVGA,
+#endif
+    .jpeg_quality = CONFIG_M5CAM_JPEG_QUALITY,
+    .fb_count = CONFIG_M5CAM_FRAME_BUFFERS,
 };
 
 static void wifi_init_softap();
@@ -80,6 +77,9 @@ static esp_err_t http_server_init();
 void app_main()
 {
     esp_log_level_set("wifi", ESP_LOG_INFO);
+    ESP_LOGI(TAG, "Profile: %d MHz XCLK, %d MHz CPU, %u JPEG buffers, quality %d",
+             CONFIG_M5CAM_XCLK_MHZ, CONFIG_ESP32_DEFAULT_CPU_FREQ_MHZ,
+             (unsigned)camera_config.fb_count, camera_config.jpeg_quality);
     
     esp_err_t err = nvs_flash_init();
     if (err != ESP_OK) {
@@ -108,7 +108,6 @@ void app_main()
 #ifdef CAM_USE_WIFI
     wifi_init_softap();
 
-    vTaskDelay(100 / portTICK_PERIOD_MS);
     ESP_ERROR_CHECK(http_server_init());
 #endif
 }
@@ -137,6 +136,9 @@ static esp_err_t send_snapshot(httpd_req_t *req){
     }
     res = httpd_resp_set_type(req, "image/jpeg");
     if(res == ESP_OK){
+        res = httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    }
+    if(res == ESP_OK){
         res = httpd_resp_set_hdr(req, "Content-Disposition", "inline; filename=capture.jpg");
     }
 
@@ -161,15 +163,12 @@ static esp_err_t jpg_httpd_handler(httpd_req_t *req)
 esp_err_t jpg_stream_httpd_handler(httpd_req_t *req){
     camera_fb_t * fb = NULL;
     esp_err_t res = ESP_OK;
-    size_t _jpg_buf_len;
-    uint8_t * _jpg_buf;
-    char * part_buf[64];
-    static int64_t last_frame = 0;
-    if(!last_frame) {
-        last_frame = esp_timer_get_time();
-    }
+    char part_buf[CAMERA_JPEG_PREFIX_SIZE];
 
     res = httpd_resp_set_type(req, _STREAM_CONTENT_TYPE);
+    if(res == ESP_OK){
+        res = httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    }
     if(res != ESP_OK){
         return res;
     }
@@ -181,48 +180,26 @@ esp_err_t jpg_stream_httpd_handler(httpd_req_t *req){
             ESP_LOGE(TAG, "Camera capture failed");
             res = ESP_FAIL;
             break;
-        } else {
-            if(fb->format != PIXFORMAT_JPEG){
-                bool jpeg_converted = frame2jpg(fb, 80, &_jpg_buf, &_jpg_buf_len);
-                if(!jpeg_converted){
-                    ESP_LOGE(TAG, "JPEG compression failed");
-                    esp_camera_fb_return(fb);
-                    res = ESP_FAIL;
-                    break;
-                }
+        }
+        if(fb->format == PIXFORMAT_JPEG){
+            int header_len = snprintf(part_buf, sizeof(part_buf), _STREAM_PART,
+                                      (unsigned)fb->len);
+            if (header_len < 0 || (size_t)header_len >= sizeof(part_buf)) {
+                res = ESP_FAIL;
             } else {
-                _jpg_buf_len = fb->len;
-                _jpg_buf = fb->buf;
+                // Prefix space belongs to this frame until it is returned.
+                char *part = (char *)fb->buf - header_len;
+                memcpy(part, part_buf, header_len);
+                res = httpd_resp_send_chunk(req, part, header_len + fb->len);
             }
-        }
-        if(res == ESP_OK){
-            size_t hlen = snprintf((char *)part_buf, 64, _STREAM_PART, _jpg_buf_len);
-
-            res = httpd_resp_send_chunk(req, (const char *)part_buf, hlen);
-        }
-        if(res == ESP_OK){
-            res = httpd_resp_send_chunk(req, (const char *)_jpg_buf, _jpg_buf_len);
-        }
-        if(res == ESP_OK){
-            res = httpd_resp_send_chunk(req, _STREAM_BOUNDARY, strlen(_STREAM_BOUNDARY));
-        }
-        if(fb->format != PIXFORMAT_JPEG){
-            free(_jpg_buf);
+        } else {
+            res = ESP_FAIL;
         }
         esp_camera_fb_return(fb);
         if(res != ESP_OK){
             break;
         }
-        int64_t fr_end = esp_timer_get_time();
-        int64_t frame_time = fr_end - last_frame;
-        last_frame = fr_end;
-        frame_time /= 1000;
-        ESP_LOGI(TAG, "MJPG: %uKB %ums (%.1ffps)",
-            (uint32_t)(_jpg_buf_len/1024),
-            (uint32_t)frame_time, 1000.0 / (uint32_t)frame_time);
     }
-
-    last_frame = 0;
     return res;
 }
 
@@ -260,6 +237,10 @@ static esp_err_t http_server_init(){
         .handler = jpg_stream_httpd_handler,
         .user_ctx = NULL
     };
+    httpd_uri_t capture_uri = jpeg_uri;
+    capture_uri.uri = "/capture";
+    httpd_uri_t stream_uri = jpeg_stream_uri;
+    stream_uri.uri = "/stream";
 
     s_capture_lock = xSemaphoreCreateMutex();
     s_capture_events = xEventGroupCreate();
@@ -273,16 +254,24 @@ static esp_err_t http_server_init(){
     httpd_config_t snapshot_options = HTTPD_DEFAULT_CONFIG();
     snapshot_options.max_open_sockets = 2;
     snapshot_options.task_priority++;
+#if CONFIG_CAMERA_CORE0 && CONFIG_ESP32_WIFI_TASK_PINNED_TO_CORE_1
+    snapshot_options.core_id = 1;
+#endif
     ESP_ERROR_CHECK(httpd_start(&snapshot_server, &snapshot_options));
     ESP_ERROR_CHECK(httpd_register_uri_handler(snapshot_server, &jpeg_uri));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(snapshot_server, &capture_uri));
     ESP_ERROR_CHECK(httpd_register_uri_handler(snapshot_server, &stream_redirect_uri));
 
     httpd_config_t stream_options = HTTPD_DEFAULT_CONFIG();
     stream_options.max_open_sockets = 2;
     stream_options.server_port = STREAM_PORT;
     stream_options.ctrl_port++;
+#if CONFIG_CAMERA_CORE0 && CONFIG_ESP32_WIFI_TASK_PINNED_TO_CORE_1
+    stream_options.core_id = 1;
+#endif
     ESP_ERROR_CHECK(httpd_start(&stream_server, &stream_options));
     ESP_ERROR_CHECK(httpd_register_uri_handler(stream_server, &jpeg_stream_uri));
+    ESP_ERROR_CHECK(httpd_register_uri_handler(stream_server, &stream_uri));
 
     return ESP_OK;
 }
@@ -296,21 +285,9 @@ static esp_err_t event_handler(void* ctx, system_event_t* event)
     case SYSTEM_EVENT_STA_GOT_IP:
       ESP_LOGI(TAG, "got ip:%s", ip4addr_ntoa(&event->event_info.got_ip.ip_info.ip));
       s_ip_addr = event->event_info.got_ip.ip_info.ip;
-      xEventGroupSetBits(s_wifi_event_group, CONNECTED_BIT);
-      break;
-    case SYSTEM_EVENT_AP_STACONNECTED:
-      ESP_LOGI(TAG, "station:" MACSTR " join, AID=%d", MAC2STR(event->event_info.sta_connected.mac),
-               event->event_info.sta_connected.aid);
-      xEventGroupSetBits(s_wifi_event_group, CONNECTED_BIT);
-      break;
-    case SYSTEM_EVENT_AP_STADISCONNECTED:
-      ESP_LOGI(TAG, "station:" MACSTR "leave, AID=%d", MAC2STR(event->event_info.sta_disconnected.mac),
-               event->event_info.sta_disconnected.aid);
-      xEventGroupClearBits(s_wifi_event_group, CONNECTED_BIT);
       break;
     case SYSTEM_EVENT_STA_DISCONNECTED:
       esp_wifi_connect();
-      xEventGroupClearBits(s_wifi_event_group, CONNECTED_BIT);
       break;
     default:
       break;
@@ -320,13 +297,12 @@ static esp_err_t event_handler(void* ctx, system_event_t* event)
 
 static void wifi_init_softap() 
 {
-  s_wifi_event_group = xEventGroupCreate();
-
   tcpip_adapter_init();
   ESP_ERROR_CHECK(esp_event_loop_init(event_handler, NULL));
 
   wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
   ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+  ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
 
   wifi_config_t wifi_config = {
       .sta = {

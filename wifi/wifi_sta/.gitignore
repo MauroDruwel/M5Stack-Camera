@@ -28,5 +28,8 @@
 *.app
 
 build/
+/main/wifi_credentials.h
+/sdkconfig
+/sdkconfig.old
 
 \.vscode/
